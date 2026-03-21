@@ -11,12 +11,12 @@ Based on prior work: [neural_ik_solver for KUKA IIWA](https://github.com/mihirk4
 | Metric | Value |
 |---|---|
 | Neural network inference | **~0.09 ms** per call |
-| FK position error (test set) | ~4.6 cm mean |
-| Overall joint RMSE | 0.30 rad (17°) |
-| Arm joint RMSE (shoulder_pan/lift, elbow) | 7–17° |
-| Wrist joint RMSE (wrist_1/2/3) | 19–22° |
+| FK position error (test set) | ~4.5 cm mean |
+| Overall joint RMSE | 0.31 rad (18°) |
+| Arm joint RMSE (shoulder_pan/lift, elbow) | 7–18° |
+| Wrist joint RMSE (wrist_1/2/3) | 20–23° |
 | Dataset size | 100,000 samples |
-| Training time (M1 CPU) | ~8 min |
+| Training time (M1 CPU) | ~12 min |
 
 ---
 
@@ -75,7 +75,7 @@ computes end-effector pose via MuJoCo forward kinematics, and saves to `data/ur5
 python train.py
 ```
 
-Trains a 5-layer MLP (`6 → 512 → 512 → 512 → 256 → 256 → 12`) mapping 6D Cartesian pose → joint angles (sin/cos encoding).
+Trains a 5-layer MLP (`9 → 512 → 512 → 512 → 256 → 256 → 12`) mapping 9D pose → joint angles (sin/cos encoding).
 Saves weights, scaler, loss curve, and training log to `model/`.
 
 ### Step 3 — Interactive Test
@@ -129,12 +129,18 @@ The robot follows the goal marker automatically. Move the marker and the robot r
 ### Neural Network
 
 ```
-Input:  [ee_x, ee_y, ee_z, euler_Z, euler_Y, euler_X]  — 6D Cartesian pose
-Output: [sin(q1)...sin(q6), cos(q1)...cos(q6)]         — 12D sin/cos encoding
-Decode: qi = atan2(sin_i, cos_i)                        — joint angles in [-π, π]
+Input:  [ee_x, ee_y, ee_z, r11, r21, r31, r12, r22, r32]  — 9D: position + 6D rotation
+Output: [sin(q1)...sin(q6), cos(q1)...cos(q6)]             — 12D sin/cos encoding
+Decode: qi = atan2(sin_i, cos_i)                            — joint angles in [-π, π]
 ```
 
-**Why sin/cos encoding?**
+**Why 6D rotation input?**
+Euler angles (ZYX) have gimbal lock singularities at pitch = ±π/2, where two different physical
+orientations map to the same angle triple. They also have ±π wrap-around discontinuities. Both
+create regions where the network cannot interpolate smoothly. The 6D representation (first two
+columns of the rotation matrix) is continuous everywhere on SO(3) with no singularities.
+
+**Why sin/cos output encoding?**
 Directly regressing joint angles with MSE fails near the ±π boundary (0 and 2π are the same
 physical angle but maximally far in Euclidean space). Sin/cos encoding avoids this discontinuity.
 
@@ -169,7 +175,10 @@ The dataset is restricted to a **single kinematic branch** with tight constraint
 - The model is trained on a single IK branch. Poses requiring `shoulder_lift > 0` or
   `elbow < 0` are outside the training distribution.
 - Wrist joints restricted to ±π/2 limits the range of reachable EE orientations.
-- FK position error of ~4.6 cm is suitable for visual demonstrations but not precision tasks.
+- FK position error of ~4.5 cm is suitable for visual demonstrations but not precision tasks.
+  The primary bottleneck is residual multi-modality: `shoulder_pan` (±π) combined with wrist
+  joints can still produce multiple joint configurations reaching the same EE pose, causing the
+  network to learn an average that is itself invalid.
 
 ---
 
@@ -180,7 +189,7 @@ The dataset is restricted to a **single kinematic branch** with tight constraint
 | `mujoco` | Physics simulation, FK, interactive viewer |
 | `torch` | Neural network training and inference |
 | `numpy` | Numerical arrays |
-| `scipy` | Rotation matrix → Euler angle conversion |
+| `scipy` | Quaternion → rotation matrix conversion |
 | `tqdm` | Progress bar during data collection |
 | `matplotlib` | Loss curve plot |
 | `glfw` | Key event handling in viewer (bundled with mujoco) |

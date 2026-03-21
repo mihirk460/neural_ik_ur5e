@@ -44,7 +44,7 @@ class IKNet(nn.Module):
     def __init__(self, dropout: float = 0.1):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(6, 512),   nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(9, 512),   nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(512, 512), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(512, 512), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(512, 256), nn.ReLU(), nn.Dropout(dropout),
@@ -67,8 +67,14 @@ class IKModel:
         self.net.load_state_dict(torch.load(weights_path, map_location="cpu"))
         self.net.eval()
 
-    def predict(self, pos: np.ndarray, euler: np.ndarray):
-        x = np.concatenate([pos, euler]).astype(np.float32)
+    def predict(self, pos: np.ndarray, quat: np.ndarray):
+        """pos: (3,) EE position. quat: MuJoCo (w,x,y,z) orientation."""
+        # Convert quat → rotation matrix → 6D continuous representation
+        r = Rotation.from_quat([quat[1], quat[2], quat[3], quat[0]])
+        R = r.as_matrix()
+        rot6d = R[:, :2].T.flatten()  # first two columns → shape (6,)
+
+        x = np.concatenate([pos, rot6d]).astype(np.float32)
         x_norm = (x - self.X_mean) / self.X_std
 
         t0 = time.perf_counter()
@@ -138,13 +144,13 @@ class WaypointManager:
 
 # ── Rotation helpers ──────────────────────────────────────────────────────────
 def quat_to_euler_zyx(quat: np.ndarray) -> np.ndarray:
-    """MuJoCo quat (w,x,y,z) → Euler ZYX."""
+    """MuJoCo quat (w,x,y,z) → Euler ZYX (for status display only)."""
     r = Rotation.from_quat([quat[1], quat[2], quat[3], quat[0]])
     return r.as_euler("ZYX", degrees=False)
 
 
 def mat_to_euler_zyx(xmat: np.ndarray) -> np.ndarray:
-    """Rotation matrix (3x3 or flat 9) → Euler ZYX."""
+    """Rotation matrix (3x3 or flat 9) → Euler ZYX (for status display only)."""
     return Rotation.from_matrix(xmat.reshape(3, 3)).as_euler("ZYX", degrees=False)
 
 
@@ -284,10 +290,9 @@ def main():
 
             # ── Continuous tracking: run inference every frame and update ctrl ──
             if tracking and reachable:
-                pos   = mj_data.mocap_pos[0].copy()
-                quat  = mj_data.mocap_quat[0].copy()
-                euler = quat_to_euler_zyx(quat)
-                joints, t_ms = ik_model.predict(pos, euler)
+                pos  = mj_data.mocap_pos[0].copy()
+                quat = mj_data.mocap_quat[0].copy()
+                joints, t_ms = ik_model.predict(pos, quat)
                 mj_data.ctrl[:6] = joints
                 last_joints = joints
                 last_t_ms   = t_ms
@@ -329,11 +334,10 @@ def main():
                     print(f"\n── Executing {n} waypoints ──")
                     tracking = False  # pause continuous tracking during waypoint execution
                     for i, (wpos, wquat) in enumerate(wp.waypoints):
-                        euler = quat_to_euler_zyx(wquat)
                         mj_data.mocap_pos[0]  = wpos
                         mj_data.mocap_quat[0] = wquat
                         if ws.is_reachable(wpos):
-                            joints, t_ms = ik_model.predict(wpos, euler)
+                            joints, t_ms = ik_model.predict(wpos, wquat)
                             print(f"  [{i+1}/{n}] inference={t_ms:.2f}ms  pos={wpos.round(3)}")
                             move_robot_to(mj_model, mj_data, viewer, joints)
                         else:

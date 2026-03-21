@@ -1,12 +1,13 @@
 """
 train.py — Train a PyTorch MLP for UR5e inverse kinematics.
 
-Input:  6D Cartesian pose (EE position + Euler ZYX angles)
+Input:  9D pose = EE position (3) + 6D continuous rotation (first 2 cols of R)
 Output: 12D sin/cos encoding of 6 joint angles
         → reconstruct joints via atan2 during inference
 
 Improvements over baseline:
   - Tighter joint limits in dataset eliminate multi-modality
+  - 6D rotation input (vs Euler ZYX) eliminates gimbal-lock discontinuities
   - OneCycleLR for smooth warmup + cosine anneal (no early stopping needed)
   - Small Gaussian noise on inputs during training for regularisation
   - 100k dataset for better coverage
@@ -46,7 +47,7 @@ VAL_FRAC     = 0.10         # remaining 10% is test
 # ── Model ─────────────────────────────────────────────────────────────────────
 class IKNet(nn.Module):
     """
-    MLP: 6D Cartesian pose → 12D sin/cos of joint angles.
+    MLP: 9D pose (position + 6D rotation) → 12D sin/cos of joint angles.
     Input normalization is applied externally (X is normalized before feeding).
     Output is sin/cos values, always in [-1, 1], no output normalization needed.
     """
@@ -54,7 +55,7 @@ class IKNet(nn.Module):
     def __init__(self, dropout: float = 0.1):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(6, 512),   nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(9, 512),   nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(512, 512), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(512, 512), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(512, 256), nn.ReLU(), nn.Dropout(dropout),
@@ -80,13 +81,13 @@ def sincos_decode(sincos: np.ndarray) -> np.ndarray:
 
 # ── Data helpers ──────────────────────────────────────────────────────────────
 def load_and_split(path: str, seed: int):
-    """Load npz, build X (6D pose) and y_sincos (12D encoding), split into train/val/test."""
+    """Load npz, build X (9D pose) and y_sincos (12D encoding), split into train/val/test."""
     npz = np.load(path)
-    joint_angles    = npz["joint_angles"].astype(np.float32)
-    ee_positions    = npz["ee_positions"].astype(np.float32)
-    ee_orientations = npz["ee_orientations"].astype(np.float32)
+    joint_angles = npz["joint_angles"].astype(np.float32)
+    ee_positions = npz["ee_positions"].astype(np.float32)
+    ee_rot6d     = npz["ee_rot6d"].astype(np.float32)
 
-    X     = np.concatenate([ee_positions, ee_orientations], axis=1)
+    X     = np.concatenate([ee_positions, ee_rot6d], axis=1)  # (N, 9)
     y_raw = joint_angles
     y_sc  = sincos_encode(joint_angles)
 
@@ -153,7 +154,6 @@ def compute_fk_error(model_nn, X_test_norm, X_test_raw, device, n_eval=2000):
     """Compute mean EE position error (metres) by running FK on predicted joints."""
     try:
         import mujoco
-        from scipy.spatial.transform import Rotation as R
 
         mj_model = mujoco.MjModel.from_xml_path("ur5e/ur5e.xml")
         mj_data  = mujoco.MjData(mj_model)
@@ -239,7 +239,7 @@ def main():
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"\nStarting training: {EPOCHS} epochs, batch={BATCH_SIZE}, max_lr={MAX_LR}")
-    print(f"  Architecture: 6→512→512→512→256→256→12 (sin/cos output, Tanh)")
+    print(f"  Architecture: 9→512→512→512→256→256→12 (sin/cos output, Tanh)")
     print(f"  Parameters  : {n_params:,}")
     print(f"  Input noise : σ={INPUT_NOISE} (normalised space)")
 
@@ -283,7 +283,7 @@ def main():
     plt.axvline(best_epoch - 1, color="gray", linestyle="--", label=f"best (ep {best_epoch})")
     plt.xlabel("Epoch")
     plt.ylabel("MSE Loss (sin/cos space)")
-    plt.title("IKNet Training — UR5e (sin/cos output encoding)")
+    plt.title("IKNet Training — UR5e (6D rotation input, sin/cos output)")
     plt.legend()
     plt.tight_layout()
     plt.savefig(CURVE_PATH, dpi=120)
